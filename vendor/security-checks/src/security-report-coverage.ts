@@ -18,14 +18,15 @@ export function compareSourceUnion(
   baselines: CoverageBaseline[], observations: ReportObservation[],
   // Trusted host mapping only; no report-provided key can authorize a quarantine substitution.
   quarantined: ReadonlyMap<string, string> = new Map(),
+  report_id?: string,
 ): SourceUnionResult {
   const snapshotDigest = reportHash(snapshot), byKey = new Map<string, string>(), conflicting = new Set<string>();
   for (const o of observations) {
-    const key = observationKey(o, snapshot), body = reportHash(o);
+    const key = observationKey(o, snapshot, report_id), body = reportHash(o);
     if (byKey.has(key) && byKey.get(key) !== body) conflicting.add(key);
     byKey.set(key, body);
   }
-  const stubKeys = new Set(observations.filter(o => o.kind === 'quarantined_observation').map(o => observationKey(o, snapshot)));
+  const stubKeys = new Set(observations.filter(o => o.kind === 'quarantined_observation').map(o => observationKey(o, snapshot, report_id)));
   if (new Set(quarantined.values()).size !== quarantined.size || [...quarantined.values()].some(k => !stubKeys.has(k))) throw Error('coverage_quarantine_mapping');
   const isMapped = (key: string, body: string) => byKey.get(key) === body || quarantined.has(key);
   let incomplete = !expected.length || quarantined.size > 0, incomparable = false;
@@ -40,7 +41,7 @@ export function compareSourceUnion(
     if (b.state !== 'complete' || !b.pagination_complete || !b.receipt_id) incomplete = true;
     const keys = new Map<string, string>();
     for (const o of b.observations) {
-      const key = observationKey(o, snapshot), body = reportHash(o);
+      const key = observationKey(o, snapshot, report_id), body = reportHash(o);
       if (keys.has(key) && keys.get(key) !== body) conflicting.add(key);
       keys.set(key, body); observed.add(key);
       if (isMapped(key, body)) mapped.add(key);
@@ -65,8 +66,8 @@ export function compareSourceUnion(
  * refuted as `refuted`, a suppressed one as `out_of_scope`. A result left out makes the union unproven.
  */
 export function selfSourceComponent(input: { id: string; version: string; configuration_digest: string; scope_digest: string; source_revision: string; retrieved_at: string; required: boolean; read_id: string;
-  observations: readonly ReportObservation[]; snapshot: AnyReportSnapshot }) {
-  const keys = input.observations.map(o => observationKey(o, input.snapshot)).sort(), set = reportHash(keys);
+  observations: readonly ReportObservation[]; snapshot: AnyReportSnapshot; report_id?: string }) {
+  const keys = input.observations.map(o => observationKey(o, input.snapshot, input.report_id)).sort(), set = reportHash(keys);
   return { id: input.id, version: input.version, configuration_digest: input.configuration_digest, scope_digest: input.scope_digest, source_revision: input.source_revision, retrieved_at: input.retrieved_at,
     state: 'complete' as const, required: input.required, reasons: [] as string[], pagination_complete: true, checkpoint: null, observed_count: keys.length, mapped_count: keys.length, missing_count: 0,
     observed_set_digest: set, mapped_set_digest: set, mapped_observation_keys: keys, baseline_receipt: input.read_id };

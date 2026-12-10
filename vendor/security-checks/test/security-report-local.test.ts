@@ -36,13 +36,13 @@ const neutral = (dependencyStatus: 'unknown' | 'not_applicable') => ({ provenanc
 const CONFIG = { engines: { reader: 'codex' }, checks: ['static.deps', 'static.read'], local_exec: false, budget_usd: 5 };
 
 /** A whole local document, sealed. `change` edits it before the digest is taken, so each test states one difference. */
-function local(variant: [Snapshot, Unavailable] = DIRTY, change: (d: SecurityReportLocal) => void = () => {}): SecurityReportLocal {
+function local(variant: [Snapshot, Unavailable] = DIRTY, change: (d: SecurityReportLocal) => void = () => {}, report_id = 'scan-1'): SecurityReportLocal {
   const [snapshot, unavailable] = structuredClone(variant);
   const at = snapshot.sha !== null ? { git_blob: BLOB } : {};
   const dep = observation('obs-dep', 'GHSA-aaaa-aaaa-aaaa', dependency), read = observation('obs-read', 'read-1', code(at)), merged = observation('obs-merged', 'read-2', code({ ...at, start_line: 13 })), refuted = observation('obs-refuted', 'read-3', code({ ...at, start_line: 40, end_line: 41 }));
-  const component = (id: string, read_id: string, observations: LocalReportObservation[]) => selfSourceComponent({ id, version: '1', configuration_digest: reportHash(CONFIG), scope_digest: reportHash(scopes), source_revision: read_id, retrieved_at: TIME, required: true, read_id, observations, snapshot });
+  const component = (id: string, read_id: string, observations: LocalReportObservation[]) => selfSourceComponent({ id, version: '1', configuration_digest: reportHash(CONFIG), scope_digest: reportHash(scopes), source_revision: read_id, retrieved_at: TIME, required: true, read_id, observations, snapshot, report_id });
   const empty = reportHash([]);
-  const d: SecurityReportLocal = { document_type: 'defensive-security-report-local', schema_version: '1.0', producer: { namespace: 'summation.secure', product: 'secure', version: '0.3.0' }, report_id: 'scan-1', generated_at: TIME, content_digest: '0'.repeat(64),
+  const d: SecurityReportLocal = { document_type: 'defensive-security-report-local', schema_version: '1.0', producer: { namespace: 'summation.secure', product: 'secure', version: '0.3.0' }, report_id, generated_at: TIME, content_digest: '0'.repeat(64),
     snapshot, unavailable, profile: { id: 'secure-default', revision: 1, digest: reportHash(CONFIG) },
     coverage: { state: 'complete', union_status: 'proven', components: [component('static.deps', 'read-deps-1', [dep]), component('static.read', 'read-code-1', [read, merged, refuted]),
       // DFRPT-20: `secure` reads no alerts, and says so.
@@ -96,7 +96,7 @@ test('DFRPT-17: a null field with no entry, an entry for a field with a value, a
   refused({ ...local(), snapshot: treeless }, /invalid/i);
 });
 
-test('DFRPT-17: a local document has no revision, no previous digest and no part, and no other field is relaxed', () => {
+test('DFRPT-17: a local document has no revision, no previous digest and no part; evidence still requires a named Git SHA', () => {
   const d = local();
   for (const extra of [{ revision: 1 }, { previous_digest: null }, { part_of: { report_id: 'root', revision: 1, part_id: 'a' } }]) refused(sealReport({ ...d, ...extra } as never), /unrecognized/i);
   const { unavailable: _unavailable, ...unlisted } = d;
@@ -143,6 +143,80 @@ test('DFRPT-17: a local observation key never equals the importable key for the 
   // It is never upgraded: relabelled as a report, the same bytes do not parse as one.
   assert.throws(() => parseSecurityReport(canonicalJson(sealReport({ ...d, document_type: 'defensive-security-report' } as never)), ['summation.secure']));
   assert.throws(() => parseLocalSecurityReport(canonicalJson({ ...d, document_type: 'defensive-security-report' })), /report_not_local/);
+});
+
+const unstated = (reason: checks.LocalTreeDigestReason = 'tree_changed_during_read', [snapshot, unavailable] = DIRTY): [Snapshot, Unavailable] => [
+  { ...snapshot, tree: { ...snapshot.tree, digest: null } }, [...unavailable, { field: 'snapshot.tree.digest', reason }],
+];
+
+test('DFRPT-17, DFRPT-23: each unstated tree reason retains the document and its findings', () => {
+  assert.deepEqual(checks.TREE_DIGEST_UNAVAILABLE_REASONS, ['tree_changed_during_read', 'tree_not_enumerated', 'tree_path_unrepresentable']);
+  for (const reason of checks.TREE_DIGEST_UNAVAILABLE_REASONS) {
+    for (const base of [DIRTY, NO_COMMIT]) {
+      const d = parse(local(unstated(reason, base)));
+      assert.equal(d.snapshot.tree.digest, null);
+      assert.deepEqual(d.unavailable.at(-1), { field: 'snapshot.tree.digest', reason });
+      assert.equal(d.findings.length, 2);
+    }
+  }
+});
+
+test('DFRPT-17, DFRPT-23: an unstated digest is listed once with its own reason and cannot name a clean tree or a commit', () => {
+  refused(local(unstated(), d => { d.unavailable.pop(); }), /report_local_unavailable/);
+  refused(local(unstated(), d => { d.unavailable.push(d.unavailable.at(-1)!); }), /report_duplicate_id/);
+  refused(local(unstated(), d => { d.unavailable.at(-1)!.reason = 'not_a_commit'; }), /report_local_unavailable/);
+  refused(local(unstated(), d => { d.snapshot.tree.dirty = false; }), /report_local_tree/);
+  refused(local(unstated(), d => { d.snapshot.tree.dirty = false; d.snapshot.sha = COMMIT; d.unavailable = d.unavailable.filter(u => u.field !== 'snapshot.sha'); }), /report_local_tree/);
+  refused(local(unstated('tree_not_enumerated', NO_COMMIT), d => {
+    for (const u of d.unavailable.filter(u => u.reason === 'not_a_commit')) u.reason = 'unsupported_object_format';
+  }), /report_local_tree/);
+});
+
+test('DFRPT-17, DFRPT-19, DFRPT-21: unstated tree keys and coverage use this report ID, not the previous run’s', () => {
+  const a = parse(local(unstated())), b = parse(local(unstated(), undefined, 'scan-2'));
+  assert.deepEqual(a.observations, b.observations);
+  const o = sourceOf(a, 'obs-dep');
+  const key = observationKey(o, a.snapshot, a.report_id);
+  assert.equal(key, reportHash([o.source_namespace, o.source_id, o.source_revision_digest, 'local', a.report_id, o.occurrence.key]));
+  assert.notEqual(key, observationKey(o, b.snapshot, b.report_id));
+  assert.throws(() => observationKey(o, a.snapshot), /report_local_key_report_id/);
+  const keys = a.observations.map(o => observationKey(o, a.snapshot, a.report_id));
+  assert.equal(new Set(keys).size, a.observations.length);
+  assert.equal(checks.observationSetDigest(a.observations, a.snapshot, a.report_id), reportHash(keys.sort()));
+  assert.notEqual(checks.observationSetDigest(a.observations, a.snapshot, a.report_id), checks.observationSetDigest(b.observations, b.snapshot, b.report_id));
+  const c = a.coverage.components[0]!, expected = { component_id: c.id, scope_digest: c.scope_digest, configuration_digest: c.configuration_digest };
+  const comparison = compareSourceUnion(a.snapshot, [expected], [{ ...expected, receipt_id: 'read-deps-1', snapshot_digest: reportHash(a.snapshot),
+    state: 'complete', pagination_complete: true, observations: [o] }], [o], undefined, a.report_id);
+  assert.equal(comparison.status, 'proven');
+  assert.equal(comparison.mapped_set_digest, c.mapped_set_digest);
+  assert.deepEqual(c.mapped_observation_keys, [key]);
+  refused(sealReport({ ...a, report_id: b.report_id }), /report_coverage_members/);
+  refused(local(unstated(), d => { d.observations.push({ ...o, observation_id: 'duplicate' }); }), /report_duplicate_observation/);
+});
+
+test('DFRPT-26: complete local checks can disclose each limit without changing coverage or union accounting', () => {
+  assert.deepEqual(checks.COMPLETE_CHECK_LIMIT_REASONS, ['handed_items_not_tried', 'signed_out_only', 'ran_without_target_source']);
+  const baseline = parse(local()).coverage;
+  for (const reason of checks.COMPLETE_CHECK_LIMIT_REASONS) {
+    const counts = reason === 'handed_items_not_tried' ? { handed_count: 10, untried_count: 9 } : {};
+    const d = parse(local(DIRTY, d => { Object.assign(d.coverage.components[0]!, { reasons: [reason], ...counts }); }));
+    const { reasons, handed_count, untried_count, ...rest } = d.coverage.components[0]!;
+    assert.deepEqual(reasons, [reason]);
+    assert.deepEqual([handed_count, untried_count], [counts.handed_count, counts.untried_count]);
+    assert.deepEqual({ ...d.coverage, components: [{ ...rest, reasons: [] }, ...d.coverage.components.slice(1)] }, baseline);
+  }
+  refused(local(DIRTY, d => { d.coverage.components[0]!.reasons = ['signed_out_only']; d.coverage.components[0]!.baseline_receipt = null; }), /report_union_unproven/);
+});
+
+test('DFRPT-26: a complete local component refuses unknown or duplicate limits and missing, stray or inconsistent counts', () => {
+  for (const change of [
+    { reasons: ['unknown_limit'] }, { reasons: ['signed_out_only', 'signed_out_only'] },
+    { reasons: ['handed_items_not_tried'] }, { reasons: ['handed_items_not_tried'], handed_count: 3 }, { reasons: ['handed_items_not_tried'], untried_count: 1 },
+    { handed_count: 3 }, { reasons: ['signed_out_only'], untried_count: 1 },
+    { reasons: ['handed_items_not_tried'], handed_count: 3, untried_count: 0 },
+    { reasons: ['handed_items_not_tried'], handed_count: 3, untried_count: 4 },
+    { state: 'incomplete', reasons: ['handed_items_not_tried'], handed_count: 3, untried_count: 1 },
+  ]) refused(local(DIRTY, d => { Object.assign(d.coverage.components[0]!, change); }), /Invalid complete-check limits or counts|too_small/);
 });
 
 test('DFRPT-18: neutral values need no evidence and no profile digest; not_applicable is neutral only off a dependency occurrence; every other value is a claim', () => {
@@ -230,13 +304,13 @@ test('DFRPT-1, DFRPT-17, DFRPT-21: a local document validates with a scope path 
     refused(local(DIRTY, d => { withFile(EVIDENCE)(d); const o = sourceOf(d, 'obs-refuted'); Object.assign(o.occurrence, { path: other }); o.occurrence.key = occurrenceKey(o.occurrence); }), /report_scope/);
 });
 
-test('DFRPT-1, DFRPT-17: a backslash, a control character and a 501-character path still refuse the tree digest and the document', () => {
+test('DFRPT-1, DFRPT-17: a backslash, a control character and a 501-character path still refuse digest derivation and any citation of that path', () => {
   const long = `${'d/'.repeat(250)}a`, fits = `${'d/'.repeat(249)}ab`;
   assert.deepEqual([long.length, fits.length], [501, 500]);
   for (const [path, why] of [['docs\\notes.md', /literal repository-relative path required/], ['docs/a\u0007b.md', /literal repository-relative path required/], ['docs/a\nb.md', /literal repository-relative path required/],
     ['docs/a\u007fb.md', /literal repository-relative path required/], [long, /too_big/]] as const) {
     assert.throws(() => treeDigest([...FILES, { path, sha256: EVIDENCE_HASH }]), why, JSON.stringify(path.slice(0, 20)));
-    // One such file among the files read leaves the producer with no digest, so with no document; a document that names one is refused.
+    // The document can report an unstated digest, but it still cannot name the unrepresentable path.
     refused(local(DIRTY, d => { d.snapshot.scopes[0]!.paths.push(path); }), why);
     refused(local(DIRTY, d => { const o = sourceOf(d, 'obs-refuted'); Object.assign(o.occurrence, { path }); }), why);
   }
@@ -244,7 +318,7 @@ test('DFRPT-1, DFRPT-17: a backslash, a control character and a 501-character pa
 });
 
 test('DFRPT-22: the entry point exports every derivation and check a local producer needs, and this file used nothing else', () => {
-  for (const name of ['SecurityReportLocal', 'parseLocalSecurityReport', 'treeDigest', 'selfSourceComponent', 'occurrenceKey', 'observationKey', 'observationSetDigest', 'canonicalJson', 'reportHash', 'documentDigest', 'sealReport', 'compareSourceUnion', 'reportJsonSchemas'] as const)
+  for (const name of ['SecurityReportLocal', 'parseLocalSecurityReport', 'treeDigest', 'selfSourceComponent', 'occurrenceKey', 'observationKey', 'observationSetDigest', 'canonicalJson', 'reportHash', 'documentDigest', 'sealReport', 'compareSourceUnion', 'reportJsonSchemas', 'TREE_DIGEST_UNAVAILABLE_REASONS', 'COMPLETE_CHECK_LIMIT_REASONS'] as const)
     assert.ok(name in checks, `the entry point exports ${name}`);
   assert.ok('local' in checks.reportJsonSchemas(), 'the local document has a published machine schema');
 });

@@ -130056,19 +130056,21 @@ var LocalReportSnapshot = external_exports.strictObject({
   repository: repositoryName.nullable(),
   sha: gitSha.nullable(),
   scopes: list(ReportScope).min(1),
-  tree: external_exports.strictObject({ digest: evidenceHash, dirty: external_exports.boolean(), base_sha: gitSha.nullable() })
+  tree: external_exports.strictObject({ digest: evidenceHash.nullable(), dirty: external_exports.boolean(), base_sha: gitSha.nullable() })
 });
+var TREE_DIGEST_UNAVAILABLE_REASONS = ["tree_changed_during_read", "tree_not_enumerated", "tree_path_unrepresentable"];
 var UNAVAILABLE = {
   "snapshot.target_id": ["no_repository_identity"],
   "snapshot.repository_id": ["no_repository_identity"],
   "snapshot.repository": ["no_repository_identity"],
   "snapshot.sha": ["not_a_commit", "dirty_tree", "unsupported_object_format"],
-  "snapshot.tree.base_sha": ["not_a_commit", "unsupported_object_format"]
+  "snapshot.tree.base_sha": ["not_a_commit", "unsupported_object_format"],
+  "snapshot.tree.digest": TREE_DIGEST_UNAVAILABLE_REASONS
 };
-var ReportUnavailable = external_exports.strictObject({ field: external_exports.enum(Object.keys(UNAVAILABLE)), reason: external_exports.enum(["no_repository_identity", "not_a_commit", "dirty_tree", "unsupported_object_format"]) });
+var ReportUnavailable = external_exports.strictObject({ field: external_exports.enum(Object.keys(UNAVAILABLE)), reason: external_exports.enum(Object.values(UNAVAILABLE).flat()) });
 var ReportProfile = external_exports.strictObject({ id, revision: external_exports.number().int().positive().safe(), digest: evidenceHash });
 var componentState = external_exports.enum(["complete", "incomplete", "failed", "not_authorized", "unsupported", "not_configured", "not_selected"]);
-var ReportCoverageComponent = external_exports.strictObject({
+var CoverageComponent = external_exports.strictObject({
   id,
   version: id,
   configuration_digest: evidenceHash,
@@ -130088,7 +130090,20 @@ var ReportCoverageComponent = external_exports.strictObject({
   mapped_observation_keys: list(evidenceHash),
   baseline_receipt: id.nullable()
 });
+var COMPLETE_CHECK_LIMIT_REASONS = ["handed_items_not_tried", "signed_out_only", "ran_without_target_source"];
+var completeLimit = external_exports.enum(COMPLETE_CHECK_LIMIT_REASONS);
+var ReportCoverageComponent = CoverageComponent.refine(
+  (c) => c.state !== "complete" || !c.reasons.some((r) => completeLimit.safeParse(r).success),
+  { path: ["reasons"], message: "Complete-check limits are local only" }
+);
+var LocalReportCoverageComponent = CoverageComponent.extend({ handed_count: count.positive().optional(), untried_count: count.positive().optional() }).refine((c) => {
+  const complete = c.state === "complete";
+  if (complete && (new Set(c.reasons).size !== c.reasons.length || c.reasons.some((r) => !completeLimit.safeParse(r).success))) return false;
+  const handed = complete && c.reasons.includes("handed_items_not_tried");
+  return handed ? c.handed_count !== void 0 && c.untried_count !== void 0 && c.untried_count <= c.handed_count : c.handed_count === void 0 && c.untried_count === void 0;
+}, { path: ["reasons"], message: "Invalid complete-check limits or counts" });
 var ReportCoverage = external_exports.strictObject({ state: external_exports.enum(["complete", "partial", "failed", "cancelled"]), union_status: external_exports.enum(["proven", "incomplete", "failed", "not_comparable"]), components: list(ReportCoverageComponent) });
+var LocalReportCoverage = ReportCoverage.extend({ components: list(LocalReportCoverageComponent) });
 var ReportOccurrence = external_exports.discriminatedUnion("kind", [
   external_exports.strictObject({ kind: external_exports.literal("dependency"), key: evidenceHash, ecosystem: external_exports.literal("npm"), package: npmPackageName, version: external_exports.union([npmExactVersion, external_exports.literal("unknown")]), manifest: reportPath, entry: reportPath }),
   external_exports.strictObject({ kind: external_exports.literal("code"), key: evidenceHash, rule: id, rule_version: id, path: reportPath, git_blob: gitSha, start_line: external_exports.number().int().positive().safe(), end_line: external_exports.number().int().positive().safe(), fingerprint: text2 }),
@@ -130165,6 +130180,7 @@ var SecurityReportLocal = external_exports.strictObject({
   ...localEnvelope,
   snapshot: LocalReportSnapshot,
   unavailable: list(ReportUnavailable),
+  coverage: LocalReportCoverage,
   observations: list(LocalReportObservation),
   findings: list(ReportFinding),
   dispositions: list(ReportDisposition),

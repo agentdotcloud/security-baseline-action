@@ -17,21 +17,37 @@ export const ReportSnapshot = z.strictObject({ target_id: id, repository_id: z.s
 // DFRPT-17: a local document's snapshot. Each identity field and the commit may be null, and each null is named in the
 // root `unavailable` list with one of that field's reasons. `tree` says what was read instead of a commit.
 export const LocalReportSnapshot = z.strictObject({ target_id: id.nullable(), repository_id: ReportSnapshot.shape.repository_id.nullable(), repository: repositoryName.nullable(), sha: gitSha.nullable(), scopes: list(ReportScope).min(1),
-  tree: z.strictObject({ digest: evidenceHash, dirty: z.boolean(), base_sha: gitSha.nullable() }) });
+  tree: z.strictObject({ digest: evidenceHash.nullable(), dirty: z.boolean(), base_sha: gitSha.nullable() }) });
+// DFRPT-22, DFRPT-23: producers state why the whole-tree digest could not be recorded.
+export const TREE_DIGEST_UNAVAILABLE_REASONS = ['tree_changed_during_read', 'tree_not_enumerated', 'tree_path_unrepresentable'] as const;
 const UNAVAILABLE = { 'snapshot.target_id': ['no_repository_identity'], 'snapshot.repository_id': ['no_repository_identity'], 'snapshot.repository': ['no_repository_identity'],
-  'snapshot.sha': ['not_a_commit', 'dirty_tree', 'unsupported_object_format'], 'snapshot.tree.base_sha': ['not_a_commit', 'unsupported_object_format'] } as const;
+  'snapshot.sha': ['not_a_commit', 'dirty_tree', 'unsupported_object_format'], 'snapshot.tree.base_sha': ['not_a_commit', 'unsupported_object_format'],
+  'snapshot.tree.digest': TREE_DIGEST_UNAVAILABLE_REASONS } as const;
 type UnavailableField = keyof typeof UNAVAILABLE;
-export const ReportUnavailable = z.strictObject({ field: z.enum(Object.keys(UNAVAILABLE) as [UnavailableField, ...UnavailableField[]]), reason: z.enum(['no_repository_identity', 'not_a_commit', 'dirty_tree', 'unsupported_object_format']) });
+export const ReportUnavailable = z.strictObject({ field: z.enum(Object.keys(UNAVAILABLE) as [UnavailableField, ...UnavailableField[]]), reason: z.enum(Object.values(UNAVAILABLE).flat()) });
 export const ReportProfile = z.strictObject({ id, revision: z.number().int().positive().safe(), digest: evidenceHash });
 // DFRPT-20: `not_selected` is a source the caller chose not to consult; `not_configured` is one the target does not offer.
 const componentState = z.enum(['complete', 'incomplete', 'failed', 'not_authorized', 'unsupported', 'not_configured', 'not_selected']);
-export const ReportCoverageComponent = z.strictObject({
+const CoverageComponent = z.strictObject({
   id, version: id, configuration_digest: evidenceHash, scope_digest: evidenceHash,
   source_revision: text, retrieved_at: date, state: componentState, required: z.boolean(), reasons: list(id),
   pagination_complete: z.boolean(), checkpoint: text.nullable(), observed_count: count, mapped_count: count, missing_count: count,
   observed_set_digest: evidenceHash, mapped_set_digest: evidenceHash, mapped_observation_keys: list(evidenceHash), baseline_receipt: id.nullable(),
 });
+// DFRPT-22, DFRPT-26: limits are local metadata, not inputs to coverage accounting.
+export const COMPLETE_CHECK_LIMIT_REASONS = ['handed_items_not_tried', 'signed_out_only', 'ran_without_target_source'] as const;
+const completeLimit = z.enum(COMPLETE_CHECK_LIMIT_REASONS);
+export const ReportCoverageComponent = CoverageComponent.refine(c => c.state !== 'complete' || !c.reasons.some(r => completeLimit.safeParse(r).success),
+  { path: ['reasons'], message: 'Complete-check limits are local only' });
+const LocalReportCoverageComponent = CoverageComponent.extend({ handed_count: count.positive().optional(), untried_count: count.positive().optional() }).refine(c => {
+  const complete = c.state === 'complete';
+  if (complete && (new Set(c.reasons).size !== c.reasons.length || c.reasons.some(r => !completeLimit.safeParse(r).success))) return false;
+  const handed = complete && c.reasons.includes('handed_items_not_tried');
+  return handed ? c.handed_count !== undefined && c.untried_count !== undefined && c.untried_count <= c.handed_count
+    : c.handed_count === undefined && c.untried_count === undefined;
+}, { path: ['reasons'], message: 'Invalid complete-check limits or counts' });
 export const ReportCoverage = z.strictObject({ state: z.enum(['complete', 'partial', 'failed', 'cancelled']), union_status: z.enum(['proven', 'incomplete', 'failed', 'not_comparable']), components: list(ReportCoverageComponent) });
+const LocalReportCoverage = ReportCoverage.extend({ components: list(LocalReportCoverageComponent) });
 export const ReportOccurrence = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('dependency'), key: evidenceHash, ecosystem: z.literal('npm'), package: npmPackageName, version: z.union([npmExactVersion, z.literal('unknown')]), manifest: reportPath, entry: reportPath }),
   z.strictObject({ kind: z.literal('code'), key: evidenceHash, rule: id, rule_version: id, path: reportPath, git_blob: gitSha, start_line: z.number().int().positive().safe(), end_line: z.number().int().positive().safe(), fingerprint: text }),
@@ -71,10 +87,10 @@ export const SecurityReport = z.strictObject({
   observations: list(ReportObservation), findings: list(ReportFinding), dispositions: list(ReportDisposition), evidence: list(ReportEvidence), recommendations: list(ReportRecommendation),
   part_of: z.strictObject({ report_id: id, revision: z.number().int().positive().safe(), part_id: id }).optional(),
 });
-// DFRPT-17: the fourth type. The report's body unchanged, no revision chain, a nullable snapshot and the `unavailable` list. Never importable.
+// DFRPT-17, DFRPT-26: no revision chain, a nullable snapshot, unavailable entries and local coverage. Never importable.
 const { revision: _revision, previous_digest: _previous, snapshot: _snapshot, ...localEnvelope } = envelope;
 export const SecurityReportLocal = z.strictObject({
-  document_type: z.literal('defensive-security-report-local'), ...localEnvelope, snapshot: LocalReportSnapshot, unavailable: list(ReportUnavailable),
+  document_type: z.literal('defensive-security-report-local'), ...localEnvelope, snapshot: LocalReportSnapshot, unavailable: list(ReportUnavailable), coverage: LocalReportCoverage,
   observations: list(LocalReportObservation), findings: list(ReportFinding), dispositions: list(ReportDisposition), evidence: list(ReportEvidence), recommendations: list(ReportRecommendation),
 });
 export const SecurityReportSet = z.strictObject({ document_type: z.literal('defensive-security-report-set'), ...envelope,
@@ -93,6 +109,7 @@ export type SecurityReportLocal = z.infer<typeof SecurityReportLocal>;
 /** A report or a local document: what one reference graph is checked over. */
 export type GraphReport = SecurityReport | SecurityReportLocal;
 export type AnyReportSnapshot = GraphReport['snapshot'];
+export type LocalTreeDigestReason = typeof TREE_DIGEST_UNAVAILABLE_REASONS[number];
 export type SecurityReportView = z.infer<typeof SecurityReportView>;
 export type ReportObservation = z.infer<typeof ReportObservation>;
 export type LocalReportObservation = z.infer<typeof LocalReportObservation>;
@@ -124,15 +141,16 @@ export function treeDigest(files: readonly { path: string; sha256: string }[]): 
   return reportHash(pairs);
 }
 export function referenceKey(ref: ReportReference, localPart = '') { return typeof ref === 'string' ? `${localPart}\0${ref}` : `${ref.part_id}\0${ref.local_id}`; }
-/** DFRPT-17: a local snapshot keys on the literal `local` and its tree digest, so a local key never equals an importable one. */
-export function observationKey(o: AnyReportObservation, snapshot: AnyReportSnapshot): string {
-  const [repository, revision] = 'tree' in snapshot ? ['local', snapshot.tree.digest] : [snapshot.repository_id, snapshot.sha];
-  return o.kind === 'quarantined_observation' ? reportHash(['quarantine', o.source_artifact_digest, o.ordinal]) : reportHash([o.source_namespace, o.source_id, o.source_revision_digest, repository, revision, o.occurrence.key]);
+/** DFRPT-17, DFRPT-21: a local source key uses `local` and the tree digest, or the report ID if the digest is unstated. */
+export function observationKey(o: AnyReportObservation, snapshot: AnyReportSnapshot, report_id?: string): string {
+  if (o.kind === 'quarantined_observation') return reportHash(['quarantine', o.source_artifact_digest, o.ordinal]);
+  const [repository, revision] = 'tree' in snapshot ? ['local', snapshot.tree.digest ?? (report_id || fail('report_local_key_report_id'))] : [snapshot.repository_id, snapshot.sha];
+  return reportHash([o.source_namespace, o.source_id, o.source_revision_digest, repository, revision, o.occurrence.key]);
 }
-export function observationSetDigest(observations: AnyReportObservation[], snapshot: AnyReportSnapshot) { return reportHash(observations.map(o => observationKey(o, snapshot)).sort()); }
+export function observationSetDigest(observations: AnyReportObservation[], snapshot: AnyReportSnapshot, report_id?: string) { return reportHash(observations.map(o => observationKey(o, snapshot, report_id)).sort()); }
 function unique(values: string[]) { if (new Set(values).size !== values.length) throw Error('report_duplicate_id'); }
-function verifyCoverage(c: SecurityReport['coverage'], observations: AnyReportObservation[], snapshot: AnyReportSnapshot) {
-  const keys = new Set(observations.map(o => observationKey(o, snapshot))), mapped = new Set<string>();
+function verifyCoverage(c: GraphReport['coverage'], observations: AnyReportObservation[], snapshot: AnyReportSnapshot, report_id: string) {
+  const keys = new Set(observations.map(o => observationKey(o, snapshot, report_id))), mapped = new Set<string>();
   const quarantined = observations.some(o => o.kind === 'quarantined_observation');
   unique(c.components.map(x => x.id));
   for (const s of c.components) {
@@ -160,7 +178,7 @@ function verifyEnvelope(d: ReportDocument | SecurityReportLocal) {
 }
 // DFRPT-17: a snapshot field is null if and only if it is listed, with a reason that field can have, and the tree agrees with them.
 function verifyLocalSnapshot(d: SecurityReportLocal) {
-  const s = d.snapshot, values: Record<UnavailableField, unknown> = { 'snapshot.target_id': s.target_id, 'snapshot.repository_id': s.repository_id, 'snapshot.repository': s.repository, 'snapshot.sha': s.sha, 'snapshot.tree.base_sha': s.tree.base_sha };
+  const s = d.snapshot, values: Record<UnavailableField, unknown> = { 'snapshot.target_id': s.target_id, 'snapshot.repository_id': s.repository_id, 'snapshot.repository': s.repository, 'snapshot.sha': s.sha, 'snapshot.tree.base_sha': s.tree.base_sha, 'snapshot.tree.digest': s.tree.digest };
   unique(d.unavailable.map(u => u.field));
   const reasons = new Map<UnavailableField, string>(d.unavailable.map(u => [u.field, u.reason]));
   for (const [field, value] of Object.entries(values) as [UnavailableField, unknown][]) {
@@ -171,6 +189,7 @@ function verifyLocalSnapshot(d: SecurityReportLocal) {
   // commit at all (content that is no commit's differs from every commit, so `dirty` is true), or a commit this
   // contract's 40-hex SHA cannot hold.
   const why = reasons.get('snapshot.sha'), base = reasons.get('snapshot.tree.base_sha');
+  if (s.tree.digest === null && (!s.tree.dirty || s.sha !== null || why !== (s.tree.base_sha === null ? 'not_a_commit' : 'dirty_tree'))) throw Error('report_local_tree');
   if (s.sha !== null ? s.tree.dirty || s.tree.base_sha !== s.sha
     : why === 'dirty_tree' ? !s.tree.dirty || s.tree.base_sha === null
     : why === 'not_a_commit' ? !s.tree.dirty || base !== 'not_a_commit'
@@ -196,7 +215,7 @@ export function validateReportGraph(reports: GraphReport[], parent?: SecurityRep
   for (const r of reports) {
     const part = partOf(r), scopes = new Map(r.snapshot.scopes.map(s => [s.scope_id, s]));
     for (const o of r.observations) {
-      const key = observationKey(o, r.snapshot); if (observedKeys.has(key)) throw Error('report_duplicate_observation'); observedKeys.add(key);
+      const key = observationKey(o, r.snapshot, r.report_id); if (observedKeys.has(key)) throw Error('report_duplicate_observation'); observedKeys.add(key);
       if (o.kind === 'quarantined_observation') continue;
       const scope = scopes.get(o.scope_id); if (!scope) throw Error('report_scope');
       const paths = o.occurrence.kind === 'dependency' ? [o.occurrence.manifest] : o.occurrence.kind === 'code' ? [o.occurrence.path] : o.occurrence.locations;
@@ -239,7 +258,7 @@ export function validateReportGraph(reports: GraphReport[], parent?: SecurityRep
       for (const ref of a.finding_ids) requireRef('findings', ref, part);
       for (const ref of a.evidence_ids) requireRef('evidence', ref, part);
     }
-    verifyCoverage(r.coverage, r.observations, r.snapshot);
+    verifyCoverage(r.coverage, r.observations, r.snapshot, r.report_id);
   }
   for (const r of reports) for (const o of r.observations) if (!covered.has(referenceKey(o.observation_id, partOf(r)))) throw Error('report_unmapped_observation');
   return tables;
@@ -296,9 +315,9 @@ export function validateReportSet(parent: SecurityReportSet, parts: SecurityRepo
   });
   for (const [key, field] of [['observations', 'observation_count'], ['findings', 'finding_count'], ['dispositions', 'disposition_count']] as const) if (parent.totals[key] !== parent.parts.reduce((n, p) => n + p[field], 0)) throw Error('report_set_counts');
   validateReportGraph(ordered, parent);
-  const keys = ordered.flatMap(r => r.observations.map(o => observationKey(o, r.snapshot))).sort();
+  const keys = ordered.flatMap(r => r.observations.map(o => observationKey(o, r.snapshot, r.report_id))).sort();
   if (reportHash(keys) !== parent.union_observation_set_digest) throw Error('report_set_union');
-  verifyCoverage(parent.coverage, ordered.flatMap(r => r.observations), parent.snapshot);
+  verifyCoverage(parent.coverage, ordered.flatMap(r => r.observations), parent.snapshot, parent.report_id);
   return ordered;
 }
 export function sealReport<T extends Omit<SecurityReport, 'content_digest'> | Omit<SecurityReportSet, 'content_digest'> | Omit<SecurityReportLocal, 'content_digest'>>(body: T): T & { content_digest: string } {
